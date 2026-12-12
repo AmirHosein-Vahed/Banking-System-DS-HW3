@@ -1,8 +1,8 @@
 {
   "name": "ds-banking-platform",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Distributed banking platform: sharding, replication and two-phase commit",
+  "description": "Fault-tolerant distributed banking platform on Kubernetes: sharding, PostgreSQL streaming replication, 2PC, autoscaling and disaster recovery",
   "main": "dist/apps/gateway/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",

@@ -4,6 +4,7 @@ export interface LoggerOptions {
   service: string;
   shard?: string;
   replica?: string;
+  version?: string;
   level?: string;
 }
 
@@ -14,6 +15,7 @@ export function createLogger(options: LoggerOptions): Logger {
       service: options.service,
       ...(options.shard === undefined ? {} : { shard: options.shard }),
       ...(options.replica === undefined ? {} : { replica: options.replica }),
+      ...(options.version === undefined ? {} : { version: options.version }),
     },
     timestamp: pino.stdTimeFunctions.isoTime,
   });

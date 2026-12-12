@@ -1,0 +1,213 @@
+# Default deny all ingress traffic in the banking namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: banking
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Gateway accepts external traffic (NodePort / Ingress) and Prometheus scrapes on 8080.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-ingress
+  namespace: banking
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+---
+# Shard A accepts traffic only from gateway, coordinator, and prometheus.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-shard-a-ingress
+  namespace: banking
+spec:
+  podSelector:
+    matchLabels:
+      app: shard-a
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: gateway
+        - podSelector:
+            matchLabels:
+              app: coordinator
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Shard B accepts traffic only from gateway, coordinator, and prometheus.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-shard-b-ingress
+  namespace: banking
+spec:
+  podSelector:
+    matchLabels:
+      app: shard-b
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: gateway
+        - podSelector:
+            matchLabels:
+              app: coordinator
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Coordinator accepts traffic only from gateway and prometheus.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-coordinator-ingress
+  namespace: banking
+spec:
+  podSelector:
+    matchLabels:
+      app: coordinator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: gateway
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 8081
+---
+# Shard A DB accepts PostgreSQL connections ONLY from shard-a, shard-a-db peers (replication), bootstrap, and backup jobs.
+# Crucially, gateway, shard-b, coordinator, and external pods are BLOCKED from reaching shard-a-db.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-shard-a-db-ingress
+  namespace: banking
+spec:
+  podSelector:
+    matchLabels:
+      app: shard-a-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: shard-a
+        - podSelector:
+            matchLabels:
+              app: shard-a-db
+        - podSelector:
+            matchLabels:
+              app: bootstrap
+        - podSelector:
+            matchLabels:
+              app: db-backup
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Shard B DB accepts PostgreSQL connections ONLY from shard-b, shard-b-db peers (replication), bootstrap, and backup jobs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-shard-b-db-ingress
+  namespace: banking
+spec:
+  podSelector:
+    matchLabels:
+      app: shard-b-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: shard-b
+        - podSelector:
+            matchLabels:
+              app: shard-b-db
+        - podSelector:
+            matchLabels:
+              app: bootstrap
+        - podSelector:
+            matchLabels:
+              app: db-backup
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Coordinator DB accepts PostgreSQL connections ONLY from coordinator, coordinator-db peers, bootstrap, and backup jobs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-coordinator-db-ingress
+  namespace: banking
+spec:
+  podSelector:
+    matchLabels:
+      app: coordinator-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+        - podSelector:
+            matchLabels:
+              app: coordinator-db
+        - podSelector:
+            matchLabels:
+              app: bootstrap
+        - podSelector:
+            matchLabels:
+              app: db-backup
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Prometheus UI is reachable on 9090 for operator observability.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-ingress
+  namespace: banking
+spec:
+  podSelector:
+    matchLabels:
+      app: prometheus
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 9090

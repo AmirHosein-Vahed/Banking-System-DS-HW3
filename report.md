@@ -1,220 +1,209 @@
-# Distributed Banking Platform — Technical Report
+# Fault-Tolerant Distributed Banking Platform on Kubernetes — Technical Report
 
-**Course:** Distributed Systems — Assignment 2  
-**Date:** 2026-11-06  
-**System Version:** 0.1.0  
-**Repository:** `https://github.com/AmirHosein-Vahed/Banking-System-DS-HW2`  
-
----
-
-## Executive Summary
-
-This report documents the architectural design, technical solutions, correctness proofs, and experimental verification of a sharded, replicated distributed banking platform. The system supports high-throughput local banking operations and atomic cross-shard account transfers governed by Two-Phase Commit (2PC). 
-
-The platform guarantees strict ACID properties across multiple PostgreSQL database instances without relying on ORMs or global databases. Replicas are completely stateless, and coordinator decisions persist in a durable transaction journal that survives abrupt process crashes and container restarts.
+**Course:** Distributed Systems — Assignment 3  
+**System Version:** 0.2.0  
+**Stack:** TypeScript (Node.js 24), Fastify 5, PostgreSQL 17 (Streaming Replication & 2PC), Kubernetes (Minikube & Multi-VM), Prometheus  
 
 ---
 
-## 1. System Architecture and Process Topology
+## 1. Architecture and Kubernetes Deployment
 
-The platform comprises nine distinct processes orchestrated via Docker Compose:
+The Assignment 2 sharded, replicated banking platform with Two-Phase Commit (2PC) has been extended for cloud-native deployment on Kubernetes (`namespace: banking`), preserving every ACID and 2PC correctness guarantee under Pod crashes, database failovers, autoscaling, and rolling updates.
 
 ```
-                       +-----------------------------------+
-    bankctl / HTTP --->|  Shard-Aware Gateway (:8080)      |
-                       |  Health Probes + Round Robin      |
-                       +---------+---------------+---------+
-                                 |               |
-              local operations   |               |  cross-shard transfers
-                                 v               v
-             +-----------------------+   +---------------------------+
-             | Shard A               |   | Coordinator (:8081)       |
-             |  replicas: a1, a2     |   |  durable tx journal       |
-             |-----------------------|   |  prepare / decide / ack   |
-             | PostgreSQL A          |   +------+-------------+------+
-             +-----------------------+          |             |
-                                                v             v
-             +-----------------------+   (2PC RPCs to shard replicas)
-             | Shard B               |
-             |  replicas: b1, b2     |
-             |-----------------------|
-             | PostgreSQL B          |
-             +-----------------------+
+                         External Client / bankctl
+                                     |
+                   NodePort (:30080) / NGINX Ingress
+                                     v
+                  +--------------------------------------+
+                  |   Gateway Deployment (2–5 Pods, HPA) |
+                  |   ShardMap Binary Search + /metrics  |
+                  +----------+----------------+----------+
+                             |                |
+        local ops (HTTP)     |                |  cross-shard 2PC
+                             v                v
+          +------------------------+    +------------------------------+
+          | Service: shard-a :8080 |    | Service: coordinator :8081   |
+          | Deployment (2–6, HPA)  |    | Deployment (1 active Pod)    |
+          +-----------+------------+    +-------+--------------+-------+
+                      |                         |              |
+                      v                         v              v
+          +------------------------+    (2PC prepare/commit/abort via
+          | shard-a-db-primary     |     shard-a & shard-b Services)
+          | StatefulSet (2 Pods)   |                   |
+          |  -0 Primary (PVC 1Gi)  |                   v
+          |  -1 Standby (PVC 1Gi)  |    +------------------------------+
+          +------------------------+    | coordinator-db-primary       |
+                                        | StatefulSet (2 Pods + PVCs)  |
+          +------------------------+    +------------------------------+
+          | Service: shard-b :8080 |
+          | Deployment (2–6, HPA)  |
+          +-----------+------------+
+                      |
+                      v
+          +------------------------+
+          | shard-b-db-primary     |
+          | StatefulSet (2 Pods)   |
+          |  -0 Primary (PVC 1Gi)  |
+          |  -1 Standby (PVC 1Gi)  |
+          +------------------------+
 ```
 
-### 1.1 Service Components
+### 1.1 Kubernetes Resource Topology
 
-1. **Shard-Aware Gateway (`:8080`):** Single point of entry for clients. Performs binary-search account routing, monitors replica health, balances load across healthy replicas using round-robin, and proxies cross-shard transfer requests to the coordinator.
-2. **Shard Replicas (`shard-a-1`, `shard-a-2`, `shard-b-1`, `shard-b-2`):** Stateless Node.js Fastify services serving both public account operations (balance, deposit, withdraw, same-shard transfer) and internal 2PC participant endpoints (`/v1/internal/2pc/*`).
-3. **Transaction Coordinator (`:8081`):** Manages the 2PC protocol state machine, persists execution journals, drives background resolution of unresolved transactions, and supports demo fault injection (`FAULTS`).
-4. **Database Tier:** Three isolated PostgreSQL 17 instances:
-   - `shard-a-db`: Accounts `A0001` through `A1000`.
-   - `shard-b-db`: Accounts `A1001` through `A2000`.
-   - `coordinator-db`: Global transaction journal, participant votes, and recovery event logs.
-5. **Bootstrap Service:** Executes schema migrations with advisory locking and seeds 2,000 accounts with initial balances (`SEED_BALANCE=1000`).
+| Component | Kind | Replicas | Service / Entry Point | Storage |
+| :--- | :--- | :--- | :--- | :--- |
+| `gateway` | `Deployment` + `PDB` + `HPA` | 2 (scales 2–5) | `NodePort :30080` & `Ingress (banking.local)` | Stateless |
+| `shard-a` | `Deployment` + `PDB` + `HPA` | 2 (scales 2–6) | `ClusterIP shard-a:8080` | Stateless |
+| `shard-b` | `Deployment` + `PDB` + `HPA` | 2 (scales 2–6) | `ClusterIP shard-b:8080` | Stateless |
+| `coordinator` | `Deployment` (`Recreate`) | 1 | `ClusterIP coordinator:8081` | Stateless (state in DB) |
+| `shard-a-db` | `StatefulSet` | 2 (3 in Multi-VM) | `shard-a-db-headless`, `shard-a-db-primary`, `shard-a-db-standby` | 1Gi PVC per Pod |
+| `shard-b-db` | `StatefulSet` | 2 (3 in Multi-VM) | `shard-b-db-headless`, `shard-b-db-primary`, `shard-b-db-standby` | 1Gi PVC per Pod |
+| `coordinator-db` | `StatefulSet` | 2 (3 in Multi-VM) | `coordinator-db-headless`, `coordinator-db-primary`, `coordinator-db-standby` | 1Gi PVC per Pod |
+| `banking-bootstrap` | `Job` | 1 (completion) | Connects to primary DB Services | Idempotent schema + seed |
+| `prometheus` | `Deployment` | 1 | `NodePort :30090` | Ephemeral TSDB (2d) |
 
----
+### 1.2 How Shard-Aware Routing Survives Pod Changes
 
-## 2. Sharding, Routing, and Replica Health
+In Assignment 2, `config/shard-map.yaml` listed static container hostnames (`shard-a-1`, `shard-a-2`). In Kubernetes, Pod names and IP addresses change continuously due to self-healing, HPA scaling, and rolling updates.
 
-### 2.1 Deterministic Shard Mapping
-The partition configuration lives in `config/shard-map.yaml`. Account ownership is defined by contiguous range boundaries:
-- **Shard A:** `A0001` – `A1000`
-- **Shard B:** `A1001` – `A2000`
-
-At startup, the `ShardMap` domain model parses and validates the YAML map for:
-1. Complete, contiguous coverage from `A0001` to `A2000` without gaps or overlaps.
-2. Uniqueness of all replica identifiers (`a1`, `a2`, `b1`, `b2`).
-3. Valid account formatting (`^A[0-9]{4}$`).
-
-A SHA-256 fingerprint of canonical shard map data is logged and returned in `GET /v1/status` to ensure cluster-wide configuration agreement.
-
-### 2.2 Account Routing & Health Probing
-Account resolution uses $O(\log N)$ binary search over sorted numeric ranges. The Gateway maintains an active `HealthRegistry` polling `/healthz` on each replica every `HEALTH_INTERVAL_MS` (default 2000ms):
-- If a replica fails 3 consecutive health checks (`HEALTH_FAILURE_THRESHOLD`), it is marked `unhealthy` and evicted from active routing.
-- Requests to a shard are distributed round-robin among its `healthy` replicas.
-- If an entire shard has no healthy replicas, requests targeting that shard fail immediately with `503 SHARD_UNAVAILABLE`. Requests are **never** misrouted to an unrelated shard.
+1. **Service-Backed Shard Map (`k8s/base/configmaps.yaml`):** `shard-map-config` maps Shard A (`A0001–A1000`) to `http://shard-a.banking.svc.cluster.local:8080` and Shard B (`A1001–A2000`) to `http://shard-b.banking.svc.cluster.local:8080`. Kubernetes `EndpointSlice` and `kube-proxy` automatically add new Ready Pods and remove terminating or unready Pods from each shard Service without requiring any shard-map reload.
+2. **Dynamic Pod Identity Propagation:** Each shard Pod receives `REPLICA_ID` from the Kubernetes Downward API (`metadata.name`) and returns it in `x-replica-id`. `ShardClient` (`src/modules/routing/adapters/shard-client.ts`) propagates the actual serving Pod's `x-replica-id` and `x-app-version` back to the client, preserving per-Pod observability while routing through Services.
+3. **Strict Shard Isolation:** `ShardMap.resolve()` performs $O(\log N)$ binary search and never falls back to another shard. If a shard has zero Ready Pods, the gateway returns `503 SHARD_UNAVAILABLE`.
 
 ---
 
-## 3. Concurrency Control and Local ACID Semantics
+## 2. Shard Distribution and Service Communication
 
-### 3.1 Single-Shard Local Operations
-Deposits, withdrawals, and same-shard transfers run within a single PostgreSQL transaction (`pg-account-store.ts`):
-
-```sql
-BEGIN;
-SELECT balance, version FROM accounts WHERE account_id = $1 FOR UPDATE;
-UPDATE accounts SET balance = balance + $2, version = version + 1 WHERE account_id = $1;
-INSERT INTO ledger_entries (tx_id, account_id, delta, reason) VALUES (...);
-INSERT INTO client_requests (request_id, payload_hash, response) VALUES (...);
-COMMIT;
-```
-
-### 3.2 Key Technical Protections
-
-1. **Ordered Lock Acquisition:** When transferring money between accounts within the same shard, row locks (`SELECT ... FOR UPDATE`) are acquired strictly in sorted account ID order (e.g., `A0100` before `A0200`). This completely eliminates deadlocks under concurrent reverse transfers (`A0100 -> A0200` vs. `A0200 -> A0100`).
-2. **Conditional Debit:** Withdrawals enforce an inline SQL condition (`WHERE balance >= amount`) alongside database `CHECK (balance >= 0)` constraints, making negative balances mathematically impossible.
-3. **Idempotency via Advisory Locks:** Duplicate client requests presenting the same `Idempotency-Key` return stored responses from `client_requests`. If the same key is reused with a different payload, `409 IDEMPOTENCY_CONFLICT` is raised. Concurrency control during key insertion uses `pg_advisory_xact_lock(hashtext(key))`.
-4. **Configurable Concurrency Limits:** Gateway and shard replicas apply `attachConcurrencyLimit`, enforcing maximum active request thresholds (`GATEWAY_MAX_CONCURRENCY=200`, `SHARD_MAX_CONCURRENCY=100`). Excess requests receive `503 OVERLOADED` with a `Retry-After: 1` header.
+- **Client → Gateway:** External requests enter via `NodePort :30080` or NGINX `Ingress` (`banking.local`) and load-balance across Ready `gateway` Pods.
+- **Local Operations (Balance, Deposit, Withdraw, Same-Shard Transfer):** Gateway resolves account ownership via `ShardMap` and forwards the request with `x-internal-token`, `x-request-id`, and `idempotency-key` to `shard-a:8080` or `shard-b:8080`. The serving shard Pod executes a single ACID PostgreSQL transaction on `shard-*-db-primary:5432` using sorted `SELECT ... FOR UPDATE` locks, conditional debit (`balance >= amount`), ledger append, and advisory-locked idempotency (`client_requests`).
+- **Cross-Shard Transfers (2PC):** Gateway forwards to `coordinator:8081`. The coordinator persists an `INIT` record in `coordinator-db-primary`, executes Phase 1 (`PREPARE TRANSACTION` in deterministic order `[toShard, fromShard]`) via `shard-a` and `shard-b` Services, durably writes `COMMIT_DECIDED` or `ABORT_DECIDED` to `tx_journal`, and drives Phase 2 (`COMMIT PREPARED` / `ROLLBACK PREPARED`) until all participants acknowledge.
 
 ---
 
-## 4. Distributed Two-Phase Commit (2PC) Protocol
+## 3. Database Replication, Persistence, and Failover
 
-Cross-shard transfers touch two independent databases and cannot use a single PostgreSQL transaction. They are managed by the coordinator via Two-Phase Commit combined with native PostgreSQL Prepared Transactions.
+### 3.1 Streaming Replication and Persistence
 
-### 4.1 State Machine
+Each database tier (`shard-a-db`, `shard-b-db`, `coordinator-db`) runs as an `OrderedReady` `StatefulSet` backed by per-Pod `PersistentVolumeClaim`s (`1Gi`, `PGDATA=/var/lib/postgresql/data/pgdata`), ensuring committed data survives Pod deletion and rescheduling.
 
-```
-         +-----------+
-         | INITIATED |
-         +-----+-----+
-               |
-               v
-         +-----------+
-         | PREPARING |
-         +-----+-----+
-               |
-     +---------+---------+
-     |                   |
-     v (all YES)         v (any NO / Timeout)
-+----+-----------+ +-----+--------+
-| COMMIT_DECIDED | | ABORT_DECIDED|
-+----+-----------+ +-----+--------+
-     |                   |
-     +---------+---------+
-               |
-               v
-         +-----------+
-         | COMPLETED |
-         +-----------+
-```
+- **PostgreSQL 17 Configuration:** Every instance runs with `max_prepared_transactions=200`, `synchronous_commit=on`, `wal_level=replica`, `max_wal_senders=10`, `max_replication_slots=10`, `hot_standby=on`, and `wal_keep_size=256MB`.
+- **Automated Standby Bootstrap:** Pod ordinal `0` initializes the database and creates the `replicator` role (`01-init-replication.sh`). Ordinal `>= 1` detects an empty `$PGDATA`, waits for ordinal `0` via `pg_isready`, runs `pg_basebackup -Fp -Xs -P -R` (writing `standby.signal` and `primary_conninfo`), and starts as a hot standby streaming WAL continuously. On subsequent Pod restarts with existing `$PGDATA`, PostgreSQL resumes directly from its PVC without re-cloning.
 
-### 4.2 Durable Journal Schema
+### 3.2 Split-Brain-Safe Failover and Standby Rejoin
 
-#### Coordinator Database (`coordinator-db`)
-- `transactions`: Primary record holding `tx_id`, `client_request_id`, `from_account`, `to_account`, `amount`, `status`, `outcome`, and timestamps.
-- `participants`: Status of each branch (`shard_id`, `gid`, `vote`, `ack`, `attempts`, `last_error`).
-- `tx_events`: Audit trail logging state transitions and error details.
+To enforce the invariant **at most one writable DB per shard**:
 
-#### Shard Database (`shard-a-db`, `shard-b-db`)
-- `participant_txs`: Local journal (`tx_id`, `gid`, `shard_id`, `ops`, `state`: `PREPARING` | `PREPARED` | `COMMITTED` | `ABORTED`).
-
-### 4.3 Phase 1: Prepare Protocol
-1. **Coordinator Init:** The coordinator generates a unique `tx_id` (UUID), writes an `INITIATED` record to `transactions`, and sets status to `PREPARING`.
-2. **Participant Dispatch:** The coordinator issues `POST /v1/internal/2pc/prepare` RPCs to the replicas for `toShard` and `fromShard`.
-3. **Participant Lock & Prepare:**
-   - Obtains a session advisory lock (`pg_advisory_lock`) on the `tx_id`.
-   - Opens a local PostgreSQL transaction:
-     ```sql
-     SET LOCAL lock_timeout = 2000;
-     -- Apply debit or credit to accounts table
-     -- Append ledger entry
-     PREPARE TRANSACTION 'tx_id:shard_id';
-     ```
-   - Writes state `PREPARED` to `participant_txs`.
-   - Returns vote `YES`.
-4. **Abort Handling:** If account validation fails (e.g., insufficient funds), or if `lock_timeout` expires, the participant rolls back, writes state `ABORTED`, and votes `NO`.
-
-### 4.4 Phase 2: Decision and Execution
-1. **Decision Persist First:**
-   - If all participants vote `YES`, the coordinator writes `status = 'COMMIT_DECIDED'`, `outcome = 'COMMITTED'` in a single database transaction.
-   - If any participant votes `NO` or times out, the coordinator writes `status = 'ABORT_DECIDED'`, `outcome = 'ABORTED'`.
-   - **Crucial Invariant:** The decision is durably committed to disk in `coordinator-db` **before** any participant is instructed to commit or abort.
-2. **Phase Two Execution:**
-   - Coordinator sends `POST /v1/internal/2pc/commit` or `/abort` RPCs to participants.
-   - Participants execute `COMMIT PREPARED 'gid'` or `ROLLBACK PREPARED 'gid'` and update `participant_txs` state to `COMMITTED` or `ABORTED`.
-   - Once all participants reply with acknowledgment (`ack = 'DONE'`), the coordinator transitions transaction status to `COMPLETED`.
+1. **Role-Based Service Selectors:** `*-db-primary` selects `app=<sts>, db-role=primary`; `*-db-standby` selects `app=<sts>, db-role=standby`. Only one Pod carries `db-role=primary`.
+2. **Fence-Before-Promote (`scripts/k8s/failover-db.sh`):**
+   - Step 1: Remove `db-role=primary` from the failed/old primary (relabeling it `db-role=fenced`) and stop its PostgreSQL process if reachable.
+   - Step 2: Promote the selected standby (`SELECT pg_promote(true, 30)`).
+   - Step 3: Poll `SELECT pg_is_in_recovery()` until it returns `f` (writable).
+   - Step 4: Label the promoted Pod `db-role=primary` and assert `count(db-role=primary) == 1`.
+3. **Read-Only Guard in Application Readiness:** Both `shard` and `coordinator` `/readyz` endpoints execute `SELECT NOT pg_is_in_recovery() AS is_primary`. Any Pod inadvertently connected to a read-only standby immediately returns `503 { database: "read_only" }` and is evicted from Service traffic until it reconnects to the writable primary.
+4. **Standby Rebuild (`scripts/k8s/rejoin-standby.sh`):** Re-clones the fenced former primary from the active primary via `pg_basebackup -R`, restarts it cleanly as a hot standby, and restores `db-role=standby`.
 
 ---
 
-## 5. Recovery Scenarios and Correctness Proofs
+## 4. Failure Handling, Self-Healing, and Transaction Recovery
 
-### 5.1 Scenario A: One Participant Rejects
-- **Situation:** Shard A votes `YES` (prepares debit), but Shard B votes `NO` due to `INSUFFICIENT_FUNDS` or validation failure.
-- **Handling:** Coordinator enters `ABORT_DECIDED`. It sends `ABORT` RPCs to Shard A. Shard A executes `ROLLBACK PREPARED`, releasing row locks and restoring balance. No money moves.
-
-### 5.2 Scenario B: Coordinator Crash After All Prepared
-- **Situation:** Both participants vote `YES` and enter `PREPARED`. Coordinator crashes (`FAULTS=crash_after_prepare`) before writing a decision.
-- **Recovery:**
-  1. Upon restart, the coordinator's background resolver scans for unresolved transactions where `status = 'PREPARING'`.
-  2. It inspects participant votes: seeing both voted `YES`, it advances the transaction to `COMMIT_DECIDED` and executes Phase 2.
-  3. Accounts are debited/credited exactly once.
-
-### 5.3 Scenario C: Coordinator Crash After Durable Decision
-- **Situation:** Coordinator writes `COMMIT_DECIDED` to disk, but crashes (`FAULTS=crash_after_decision`) before receiving acknowledgments from participants.
-- **Recovery:**
-  1. Upon restart, the resolver finds `status = 'COMMIT_DECIDED'`.
-  2. Because the decision was already persisted, the resolver **never** re-evaluates votes or converts the outcome to `ABORT`.
-  3. It re-issues `COMMIT` RPCs to participants until all confirm `ack = 'DONE'`, then marks the transaction `COMPLETED`.
+- **Application vs. Database Availability:**
+  - `/healthz` (Kubernetes `livenessProbe`) checks only the Node.js event loop and never queries PostgreSQL. If a shard database temporarily fails over, Kubernetes does **not** crash-loop healthy application Pods.
+  - `/readyz` (Kubernetes `readinessProbe`) verifies database connectivity, writable primary status (`NOT pg_is_in_recovery()`), and non-draining state. Unhealthy or DB-disconnected Pods are immediately removed from Service endpoints.
+- **Graceful In-Flight Request Draining:** On `SIGTERM`, `gateway`, `shard`, and `coordinator` set `shuttingDown = true` (flipping `/readyz` to `503`), execute a `preStop: sleep 5` hook alongside `SHUTDOWN_DRAIN_MS=5000` so `kube-proxy` updates Endpoints before Fastify stops accepting new connections, and then call `app.close()` to drain all in-flight HTTP requests before closing PostgreSQL pools.
+- **Coordinator Crash Recovery:** `coordinator` runs with `strategy: Recreate` (preventing concurrent active coordinators). On startup, it runs `service.resolveOnce()` before `/readyz` returns `200`, and repeats recovery sweeps every `RESOLVER_INTERVAL_MS` (5s):
+  - Transactions interrupted before a durable decision (`INIT` / `PREPARING`) are aborted (`ROLLBACK PREPARED`) under presumed abort.
+  - Transactions interrupted after `COMMIT_DECIDED` are replayed forward (`COMMIT PREPARED`) until all participants acknowledge.
+  - Clients can query uncertain transactions at any time via `GET /v1/transactions/:txId`.
 
 ---
 
-## 6. Experimental Verification
+## 5. Autoscaling and Rolling Updates
 
-The platform was subjected to seven automated experiment suites located in `scripts/experiments/`. All tests run against the live Docker Compose deployment.
+### 5.1 Resource Budgets and HPA (`k8s/base/hpa.yaml`)
 
-| Exp # | Experiment Name | Key Claim Tested | Result | Artifact Directory |
-|:---:|:---|:---|:---:|:---|
-| **01** | Shard Distribution | Routing matches range boundaries (`A0001–A1000` -> Shard A; `A1001–A2000` -> Shard B). | **PASS** | `artifacts/...-01-shard-distribution` |
-| **02** | Replica Load Distribution | Gateway balances reads across `a1`/`a2` and `b1`/`b2` round-robin. | **PASS** | `artifacts/...-02-replica-distribution` |
-| **03** | Concurrent Replica Ops | 120 concurrent deposits/withdrawals across replicas yield exact net balance. | **PASS** | `artifacts/...-03-concurrent-clients` |
-| **04** | Replica Failover | Stopping `shard-a-2` routes 100% traffic to `shard-a-1` without request loss. | **PASS** | `artifacts/...-04-replica-failover` |
-| **05** | Transfers & Conservation | Local vs. cross-shard transfers maintain total money supply across shards. | **PASS** | `artifacts/...-05-transfers` |
-| **06** | Interrupted 2PC Recovery | Coordinator recovers cleanly from crashes post-prepare (B) and post-decision (C). | **PASS** | `artifacts/...-06-coordinator-recovery` |
-| **07** | Concurrent Transfers | 40 concurrent bidirectional cross-shard transfers complete with exact money conservation. | **PASS** | `artifacts/...-07-concurrent-transfers` |
+| Workload | CPU Request / Limit | Memory Request / Limit | HPA Target | Min / Max Replicas |
+| :--- | :--- | :--- | :--- | :--- |
+| `shard-a`, `shard-b` | `100m` / `500m` | `128Mi` / `256Mi` | 50% CPU utilization | 2 / 6 |
+| `gateway` | `100m` / `500m` | `128Mi` / `256Mi` | 60% CPU utilization | 2 / 5 |
+| `coordinator` | `100m` / `500m` | `128Mi` / `256Mi` | Fixed (single active) | 1 |
+| PostgreSQL DBs | `100m` / `500m` | `192Mi` / `512Mi` | StatefulSet | 2 (3 in Multi-VM) |
 
----
+Scale-up stabilization is set to `15s` (up to +2 Pods per 30s) and scale-down stabilization to `60s` (at most -1 Pod per 60s), preventing thrashing while allowing rapid scaling under burst load. Because shard Pods are completely stateless and PostgreSQL serializes conflicting account writes via row locks and idempotency keys, banking correctness is invariant to replica count changes.
 
-## 7. Limitations and Future Work
+### 5.2 Rolling Updates and Rollback
 
-1. **Single Coordinator Instance:** The coordinator is a single process. While its state is fully durable in PostgreSQL and recovers automatically upon restart, cross-shard transfers are unavailable while the coordinator container is down.
-2. **Prepared Transaction Lock Duration:** PostgreSQL prepared transactions hold row locks until Phase 2 completes. Prolonged network partitions between coordinator and shards can cause lock contention on touched accounts.
-3. **Round-Robin Policy:** Replica routing uses static round-robin and active health probes without inspecting real-time CPU/memory utilization or in-flight HTTP request counts.
+Stateless Deployments (`gateway`, `shard-a`, `shard-b`) use `RollingUpdate` with `maxUnavailable: 0`, `maxSurge: 1`, and `PodDisruptionBudget (minAvailable: 1)`. Combined with `preStop` draining and `/readyz` gating:
+- A healthy rollout (`kubectl -n banking set env deployment/shard-a APP_VERSION=0.2.1`) brings up new Ready Pods before terminating old Pods, verified via `x-shard-version`.
+- A broken rollout (e.g., invalid image tag) leaves the surge Pod unready while all existing replicas continue serving 100% of traffic; `kubectl -n banking rollout undo deployment/shard-a` cleanly restores the previous revision.
 
 ---
 
-## 8. Conclusion
+## 6. Security and Observability
 
-The distributed banking platform fulfills all core requirements of Assignment 2. By combining Fastify, PostgreSQL prepared transactions, idempotent journal logging, and robust concurrency controls, the system guarantees strong data consistency and durability across sharded databases under concurrent client load and severe process failures.
+### 6.1 Enforced NetworkPolicy Restrictions (`k8s/base/network-policies.yaml`)
+
+A `default-deny-ingress` policy blocks all Pod-to-Pod ingress in `namespace: banking` unless explicitly permitted:
+- `gateway:8080`: accepts external NodePort/Ingress traffic and Prometheus scrapes.
+- `shard-a:8080` / `shard-b:8080`: accepts traffic **only** from `gateway`, `coordinator`, and `prometheus`.
+- `coordinator:8081`: accepts traffic **only** from `gateway` and `prometheus`.
+- `shard-a-db:5432`: accepts traffic **only** from `shard-a`, `shard-a-db` (replication), `bootstrap`, and `db-backup`. Crucially, `shard-b`, `gateway`, `coordinator`, and rogue Pods are **blocked** from reaching `shard-a-db` (and symmetrically for `shard-b-db` and `coordinator-db`).
+
+All sensitive credentials (`INTERNAL_TOKEN`, PostgreSQL passwords, DB URLs) are stored in Kubernetes `Secret` (`banking-secrets`); non-sensitive tuning lives in `ConfigMap` (`banking-config`, `shard-map-config`).
+
+### 6.2 Logs and Prometheus Metrics
+
+- **Structured Logs (Pino JSON):** Every request and recovery event logs `service`, `shard`, `replica` (Pod name), `version`, `requestId`, `action`, `account`, `statusCode`, and `latencyMs`.
+- **Prometheus Metrics (`/metrics` + `k8s/observability/prometheus.yaml`):** Zero-dependency Prometheus 0.0.4 exposition on `gateway`, `shard-a`, `shard-b`, and `coordinator`, tracking:
+  - `http_requests_total{service,method,route,status}`
+  - `http_request_duration_seconds` (histogram)
+  - `http_requests_in_flight{service}`
+  - `banking_db_available{service,shard}` and `banking_db_writable{service,shard}`
+  - `banking_gateway_shard_healthy_replicas{shard}`
+  - `banking_coordinator_transactions_by_state{state}` and `banking_coordinator_recovery_sweeps_total{result,reason}`
+
+---
+
+## 7. Failure Experiments and Verification Methodology
+
+All 7 required experiments are automated under `scripts/k8s/experiments/` and invoke `scripts/k8s/verify-state.sh`, which checks PostgreSQL directly (never relying solely on HTTP 200 or Pod status):
+- `SELECT count(*), sum(balance), min(balance) FROM accounts` across both shards (exact account count = 2,000, `min >= 0`, exact money conservation).
+- `SELECT count(*) FROM pg_prepared_xacts` == `0` on both shards.
+- `SELECT count(*) FROM tx_journal WHERE state NOT IN ('COMMITTED','ABORTED')` == `0` on `coordinator-db`.
+- `SELECT pg_is_in_recovery()` confirming **exactly 1** writable primary per StatefulSet and active streaming standbys in `pg_stat_replication`.
+
+| # | Experiment Script | Injected Failure / Workload | Observed Behavior & DB-State Proof |
+| :--- | :--- | :--- | :--- |
+| 1 | `01-app-pod-failure.sh` | Force-delete a `shard-a` Pod (`--grace-period=0 --force`) during 60 concurrent deposits | Surviving replica continues serving; K8s recreates Pod; DB `balance(A0101) == initial + succeeded_200` and total money conserved. |
+| 2 | `02-primary-db-failure.sh` | Commit marker deposit, verify replication on standby, fence & fail over `shard-a-db-0 → shard-a-db-1`, write post-failover deposit, rejoin old primary | Standby holds exact pre-failover deposit; post-failover write commits on promoted primary; exactly 1 writable DB; redundancy restored. |
+| 3 | `03-concurrent-transactions.sh` | 80 opposing same-shard transfers + 60 opposing cross-shard 2PC transfers concurrently | Zero deadlocks (ordered locks); exact pairwise and global money conservation (`SUM(balance) == initial_total`); zero leaked prepared xacts. |
+| 4 | `04-coordinator-interruption.sh` | Inject `FAULTS=crash_after_prepare` (Scenario A) and `FAULTS=crash_after_decision` (Scenario B), then clear faults for K8s restart | Scenario A resolves to `ABORTED` (balances unchanged); Scenario B resolves to `COMMITTED` (exact debit/credit applied); `pg_prepared_xacts == 0`. |
+| 5 | `05-autoscaling-under-load.sh` | Sustained concurrent read + deposit load (5,200 requests) against `shard-a` | `shard-a-hpa` observes CPU > 50% via `metrics-server` and scales replicas above 2; DB balance matches exact committed deposits. |
+| 6 | `06-rolling-update-under-load.sh` | Roll out `APP_VERSION=0.2.1` under 80 concurrent deposits, then deploy broken image tag and execute `kubectl rollout undo` | Zero dropped writes during healthy rollout (`x-shard-version: 0.2.1`); `maxUnavailable: 0` keeps service up during broken surge; rollback restores clean state with exact DB balances. |
+| 7 | `07-repeated-requests-and-security.sh` | 5× identical deposit retries + 5× identical cross-shard transfer retries with same `Idempotency-Key`; TCP probe from `shard-a` to `shard-a-db` vs `shard-b-db` | Exactly 1 balance mutation and 1 `tx_journal` row; `shard-a → shard-a-db:5432` `ALLOWED`, `shard-a → shard-b-db:5432` `BLOCKED` by `NetworkPolicy`. |
+
+> **Reproducing Live Evidence:** Run `make k8s-deploy && make k8s-exp-all` on Minikube (`--cni=calico` + `metrics-server`). Each experiment saves full stdout logs and JSON load outputs into `artifacts/k8s-<timestamp>-<experiment>/`.
+
+---
+
+## 8. Advanced Bonus I & Expert Bonus II: Multi-VM Cluster and Disaster Recovery
+
+### 8.1 Multi-VM Architecture (`k8s/overlays/multi-vm/`)
+
+- **Cluster Topology:** 3 VMs bootstrapped via `kubeadm` + Calico CNI (`vm1`: control plane with periodic `etcd` snapshots + off-host PKI backup; `vm2` & `vm3`: worker nodes).
+- **Workload Spreading (`spread-patch.yaml`):** `topologySpreadConstraints` (`topologyKey: kubernetes.io/hostname`, `maxSkew: 1`) spread `gateway`, `shard-a`, and `shard-b` Pods across both workers.
+- **3-Replica Database HA (`db-ha-patch.yaml`) & Independent Backups (`backup-cronjob.yaml`):** Each shard DB and coordinator DB runs 3 replicas (primary + local standby + cross-worker standby on the opposite worker with independent local PVC storage), complemented by a 15-minute `banking-db-backup` `CronJob` executing `pg_dump -Fc` to an independent backup PVC.
+
+### 8.2 Worker Interruption (Bonus I) & Permanent VM Loss (Bonus II)
+
+- **Bonus I (`scripts/multi-vm/bonus1-worker-interruption.sh <worker>`):** Cordons the interrupted worker, fences any primary DB Pod hosted on it, promotes the surviving cross-worker standby on the healthy worker, and runs `verify-state.sh` to prove zero split-brain and intact balances.
+- **Bonus II Scenario A — Permanent Worker Loss (`scripts/multi-vm/bonus2-worker-loss-recovery.sh <dead-worker>`):** Fences dead primary Pods, promotes surviving cross-worker standbys, removes dead Pods/orphaned local PVCs/node entry, lets the coordinator's recovery sweep resolve any interrupted 2PC transfers, and rebuilds standby redundancy on surviving/replacement worker capacity.
+- **Bonus II Scenario B — Permanent Control-Plane Loss (`scripts/multi-vm/bonus2-control-plane-recovery.sh`):** Restores `/etc/kubernetes/pki` and `/var/lib/etcd` from off-host `etcdctl snapshot save` backups on a replacement VM (or promoted worker), re-initializes the control plane with `kubeadm init --ignore-preflight-errors=DirAvailable--var-lib-etcd`, reconnects workers, proves Kubernetes can schedule and manage Pods again, and verifies all database and 2PC invariants via `verify-state.sh`.
+
+---
+
+## 9. Limitations and Trade-Offs
+
+1. **Controlled vs. Fully Automatic DB Failover:** Failover is orchestrated via an explicit fence-before-promote script (`failover-db.sh`) rather than an autonomous Raft/Patroni operator. This eliminates accidental split-brain in small 2-worker clusters at the cost of manual/scripted failover latency (seconds).
+2. **Asynchronous vs. Synchronous Standby Replication:** Default streaming replication (`synchronous_commit=on` locally, asynchronous WAL shipping to standby) minimizes commit latency while keeping standby lag in the millisecond range. Enabling `synchronous_standby_names = '*'` guarantees zero RPO on sudden primary disk loss at the cost of blocking writes when no standby is connected (consistent with the rule that unavailability is preferred over incorrectness).
+3. **Single Active Coordinator:** The coordinator runs as 1 active Pod (`strategy: Recreate`) backed by replicated `coordinator-db`. Brief coordinator unavailability during restarts causes temporary blocking of new cross-shard transfers while preserving strict 2PC safety and automatic recovery on restart.

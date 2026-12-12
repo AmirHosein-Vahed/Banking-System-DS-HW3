@@ -1,0 +1,54 @@
+# Multi-VM 3-replica DB topology per shard (Bonus I & II):
+#   ordinal 0: primary on worker A
+#   ordinal 1: local standby on worker A (same node or spread)
+#   ordinal 2: cross-worker standby on worker B with independent local PVC
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: shard-a-db
+  namespace: banking
+spec:
+  replicas: 3
+  template:
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: shard-a-db
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: shard-b-db
+  namespace: banking
+spec:
+  replicas: 3
+  template:
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: shard-b-db
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: coordinator-db
+  namespace: banking
+spec:
+  replicas: 3
+  template:
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: coordinator-db

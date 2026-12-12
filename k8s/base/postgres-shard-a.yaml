@@ -1,0 +1,163 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: shard-a-db-headless
+  namespace: banking
+  labels:
+    app: shard-a-db
+    tier: database
+    shard: A
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: shard-a-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shard-a-db-primary
+  namespace: banking
+  labels:
+    app: shard-a-db
+    tier: database
+    shard: A
+    db-role: primary
+spec:
+  selector:
+    app: shard-a-db
+    db-role: primary
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shard-a-db-standby
+  namespace: banking
+  labels:
+    app: shard-a-db
+    tier: database
+    shard: A
+    db-role: standby
+spec:
+  selector:
+    app: shard-a-db
+    db-role: standby
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: shard-a-db
+  namespace: banking
+  labels:
+    app: shard-a-db
+    tier: database
+    shard: A
+spec:
+  serviceName: shard-a-db-headless
+  replicas: 2
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      app: shard-a-db
+  template:
+    metadata:
+      labels:
+        app: shard-a-db
+        tier: database
+        shard: A
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/scripts/entrypoint.sh"]
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: STS_NAME
+              value: shard-a-db
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POSTGRES_DB
+              value: shard_a
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: POSTGRES_PASSWORD
+            - name: REPLICATION_USER
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: REPLICATION_USER
+            - name: REPLICATION_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: REPLICATION_PASSWORD
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: pg-scripts
+              mountPath: /scripts/entrypoint.sh
+              subPath: entrypoint.sh
+            - name: pg-scripts
+              mountPath: /docker-entrypoint-initdb.d/01-init-replication.sh
+              subPath: 01-init-replication.sh
+      volumes:
+        - name: pg-scripts
+          configMap:
+            name: postgres-replication-scripts
+            defaultMode: 0755
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

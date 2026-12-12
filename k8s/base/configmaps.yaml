@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: banking-config
+  namespace: banking
+  labels:
+    app.kubernetes.io/part-of: ds-assignment3
+data:
+  APP_VERSION: "0.2.0"
+  LOG_LEVEL: "info"
+  SHARD_MAP_PATH: "/etc/banking/shard-map.yaml"
+  COORDINATOR_URL: "http://coordinator.banking.svc.cluster.local:8081"
+  HEALTH_INTERVAL_MS: "2000"
+  HEALTH_TIMEOUT_MS: "500"
+  HEALTH_FAILURE_THRESHOLD: "3"
+  HEALTH_PROBE_PATH: "/readyz"
+  SHARD_REQUEST_TIMEOUT_MS: "5000"
+  COORDINATOR_REQUEST_TIMEOUT_MS: "20000"
+  PREPARE_TIMEOUT_MS: "5000"
+  RESOLVER_INTERVAL_MS: "5000"
+  DB_POOL_SIZE: "10"
+  GATEWAY_MAX_CONCURRENT_REQUESTS: "200"
+  SHARD_MAX_CONCURRENT_REQUESTS: "100"
+  COORDINATOR_MAX_CONCURRENT_REQUESTS: "200"
+  SHUTDOWN_DRAIN_MS: "5000"
+  SEED_BALANCE: "1000"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shard-map-config
+  namespace: banking
+  labels:
+    app.kubernetes.io/part-of: ds-assignment3
+data:
+  shard-map.yaml: |
+    version: 2
+    shards:
+      A:
+        ranges:
+          - from: A0001
+            to: A1000
+        replicas:
+          - id: shard-a-svc
+            url: http://shard-a.banking.svc.cluster.local:8080
+      B:
+        ranges:
+          - from: A1001
+            to: A2000
+        replicas:
+          - id: shard-b-svc
+            url: http://shard-b.banking.svc.cluster.local:8080
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-replication-scripts
+  namespace: banking
+  labels:
+    app.kubernetes.io/part-of: ds-assignment3
+data:
+  01-init-replication.sh: |
+    #!/bin/sh
+    set -eu
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
+      DO \$\$
+      BEGIN
+        IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${REPLICATION_USER}') THEN
+          CREATE ROLE ${REPLICATION_USER} WITH REPLICATION LOGIN PASSWORD '${REPLICATION_PASSWORD}';
+        END IF;
+      END
+      \$\$;
+    EOSQL
+    echo "host replication ${REPLICATION_USER} 0.0.0.0/0 scram-sha-256" >> "${PGDATA}/pg_hba.conf"
+    echo "host all all 0.0.0.0/0 scram-sha-256" >> "${PGDATA}/pg_hba.conf"
+
+  entrypoint.sh: |
+    #!/bin/sh
+    set -eu
+    ORDINAL="${HOSTNAME##*-}"
+    PRIMARY_HOST="${STS_NAME}-0.${STS_NAME}-headless.${POD_NAMESPACE}.svc.cluster.local"
+    PG_FLAGS="-c max_prepared_transactions=200 -c synchronous_commit=on -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 -c hot_standby=on -c wal_keep_size=256MB -c logging_collector=off"
+
+    mkdir -p "$PGDATA"
+    chown -R postgres:postgres "$PGDATA"
+    chmod 0700 "$PGDATA"
+
+    if [ ! -s "${PGDATA}/PG_VERSION" ]; then
+      if [ "$ORDINAL" = "0" ]; then
+        echo "[pg-ha] Initializing primary node ${HOSTNAME} (ordinal 0)"
+        exec docker-entrypoint.sh postgres $PG_FLAGS
+      else
+        echo "[pg-ha] Initializing standby node ${HOSTNAME} from primary ${PRIMARY_HOST}"
+        until pg_isready -h "$PRIMARY_HOST" -p 5432 -U "$POSTGRES_USER" >/dev/null 2>&1; do
+          echo "[pg-ha] Waiting for primary ${PRIMARY_HOST}..."
+          sleep 2
+        done
+        su-exec postgres sh -c "
+          rm -rf '${PGDATA:?}'/*
+          PGPASSWORD='${REPLICATION_PASSWORD}' pg_basebackup \
+            -h '${PRIMARY_HOST}' \
+            -p 5432 \
+            -U '${REPLICATION_USER}' \
+            -D '${PGDATA}' \
+            -Fp -Xs -P -R
+        "
+        chmod 0700 "$PGDATA"
+        echo "[pg-ha] Basebackup complete on ${HOSTNAME}; starting hot standby"
+        exec su-exec postgres postgres -D "$PGDATA" $PG_FLAGS
+      fi
+    else
+      echo "[pg-ha] Existing PGDATA found on ${HOSTNAME}; resuming PostgreSQL"
+      exec su-exec postgres postgres -D "$PGDATA" $PG_FLAGS
+    fi

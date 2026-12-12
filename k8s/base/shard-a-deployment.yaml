@@ -1,0 +1,130 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: shard-a
+  namespace: banking
+  labels:
+    app: shard-a
+    tier: application
+    shard: A
+spec:
+  selector:
+    app: shard-a
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shard-a
+  namespace: banking
+  labels:
+    app: shard-a
+    tier: application
+    shard: A
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: shard-a
+  template:
+    metadata:
+      labels:
+        app: shard-a
+        tier: application
+        shard: A
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: shard-a
+          image: ds-banking:0.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/apps/shard/main.js"]
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: banking-config
+          env:
+            - name: PORT
+              value: "8080"
+            - name: SHARD_ID
+              value: "A"
+            - name: REPLICA_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: MAX_CONCURRENT_REQUESTS
+              valueFrom:
+                configMapKeyRef:
+                  name: banking-config
+                  key: SHARD_MAX_CONCURRENT_REQUESTS
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: SHARD_A_DATABASE_URL
+            - name: INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: INTERNAL_TOKEN
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          volumeMounts:
+            - name: shard-map
+              mountPath: /etc/banking
+              readOnly: true
+      volumes:
+        - name: shard-map
+          configMap:
+            name: shard-map-config
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: shard-a-pdb
+  namespace: banking
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: shard-a

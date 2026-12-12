@@ -6,7 +6,7 @@ on:
 
 jobs:
   quality:
-    name: typecheck, lint, unit tests, build
+    name: typecheck, lint, unit tests, build, k8s manifests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,6 +19,10 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - name: Validate Kubernetes manifests and shell scripts
+        run: |
+          python3 -c "import glob, yaml; [list(yaml.safe_load_all(open(f))) for f in glob.glob('k8s/**/*.yaml', recursive=True)]"
+          for s in scripts/k8s/*.sh scripts/k8s/experiments/*.sh scripts/multi-vm/*.sh; do bash -n "$s"; done
 
   integration:
     name: compose smoke test and integration tests

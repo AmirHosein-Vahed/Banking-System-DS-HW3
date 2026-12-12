@@ -1,0 +1,57 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: banking-bootstrap
+  namespace: banking
+  labels:
+    app: bootstrap
+    tier: job
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: bootstrap
+        tier: job
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: bootstrap
+          image: ds-banking:0.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/apps/bootstrap/main.js"]
+          envFrom:
+            - configMapRef:
+                name: banking-config
+          env:
+            - name: SHARD_A_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: SHARD_A_DATABASE_URL
+            - name: SHARD_B_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: SHARD_B_DATABASE_URL
+            - name: COORDINATOR_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: COORDINATOR_DATABASE_URL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: shard-map
+              mountPath: /etc/banking
+              readOnly: true
+      volumes:
+        - name: shard-map
+          configMap:
+            name: shard-map-config

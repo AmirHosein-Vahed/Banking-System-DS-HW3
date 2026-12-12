@@ -6,6 +6,7 @@ export interface HealthRegistryOptions {
   readonly intervalMs: number;
   readonly timeoutMs: number;
   readonly failureThreshold: number;
+  readonly probePath?: string;
   readonly logger: Logger;
 }
 
@@ -23,9 +24,11 @@ interface ReplicaState {
 export class HealthRegistry {
   private readonly states = new Map<string, ReplicaState>();
   private readonly cursors = new Map<string, number>();
+  private readonly probePath: string;
   private timer: NodeJS.Timeout | undefined;
 
   constructor(private readonly options: HealthRegistryOptions) {
+    this.probePath = options.probePath ?? '/healthz';
     for (const shard of options.shardMap.allShards()) {
       for (const replica of shard.replicas) {
         this.states.set(replica.url, {
@@ -89,7 +92,7 @@ export class HealthRegistry {
     const timer = setTimeout(() => controller.abort(), this.options.timeoutMs);
     let ok = false;
     try {
-      const response = await fetch(`${state.endpoint.url}/healthz`, {
+      const response = await fetch(`${state.endpoint.url}${this.probePath}`, {
         signal: controller.signal,
         headers: { accept: 'application/json' },
       });

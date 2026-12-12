@@ -1,6 +1,11 @@
 import Fastify from 'fastify';
 import { z } from 'zod';
-import { parseEnv, portSchema, positiveIntSchema } from '../../shared/infra/env';
+import {
+  nonNegativeIntSchema,
+  parseEnv,
+  portSchema,
+  positiveIntSchema,
+} from '../../shared/infra/env';
 import { createLogger } from '../../shared/infra/logger';
 import { ShardMap } from '../../modules/routing/domain/shard-map';
 import { HealthRegistry } from '../../modules/routing/application/health-registry';
@@ -9,9 +14,12 @@ import { CoordinatorClient } from '../../modules/coordination/adapters/coordinat
 import { registerGatewayRoutes } from './routes';
 import { attachRequestLogging, registerErrorHandler } from '../../shared/infra/http';
 import { attachConcurrencyLimit } from '../../shared/infra/concurrency';
+import { attachHttpMetrics, createServiceMetrics } from '../../shared/infra/metrics';
 
 const envSchema = z.object({
   PORT: portSchema.default(8080),
+  APP_VERSION: z.string().min(1).default('0.2.0'),
+  REPLICA_ID: z.string().min(1).default('gateway'),
   SHARD_MAP_PATH: z.string().min(1).default('./config/shard-map.yaml'),
   COORDINATOR_URL: z.string().url(),
   INTERNAL_TOKEN: z.string().min(1),
@@ -19,14 +27,21 @@ const envSchema = z.object({
   HEALTH_INTERVAL_MS: positiveIntSchema.default(2000),
   HEALTH_TIMEOUT_MS: positiveIntSchema.default(500),
   HEALTH_FAILURE_THRESHOLD: positiveIntSchema.default(3),
+  HEALTH_PROBE_PATH: z.string().min(1).default('/healthz'),
   SHARD_REQUEST_TIMEOUT_MS: positiveIntSchema.default(5000),
   COORDINATOR_REQUEST_TIMEOUT_MS: positiveIntSchema.default(20_000),
+  SHUTDOWN_DRAIN_MS: nonNegativeIntSchema.default(0),
   LOG_LEVEL: z.string().default('info'),
 });
 
 async function main(): Promise<void> {
   const env = parseEnv(envSchema);
-  const logger = createLogger({ service: 'gateway', level: env.LOG_LEVEL });
+  const logger = createLogger({
+    service: 'gateway',
+    replica: env.REPLICA_ID,
+    version: env.APP_VERSION,
+    level: env.LOG_LEVEL,
+  });
   const shardMap = ShardMap.load(env.SHARD_MAP_PATH);
   logger.info(
     { version: shardMap.version, fingerprint: shardMap.fingerprint(), ranges: shardMap.describeRanges() },
@@ -38,6 +53,7 @@ async function main(): Promise<void> {
     intervalMs: env.HEALTH_INTERVAL_MS,
     timeoutMs: env.HEALTH_TIMEOUT_MS,
     failureThreshold: env.HEALTH_FAILURE_THRESHOLD,
+    probePath: env.HEALTH_PROBE_PATH,
     logger,
   });
   await health.start();
@@ -54,6 +70,16 @@ async function main(): Promise<void> {
     timeoutMs: env.COORDINATOR_REQUEST_TIMEOUT_MS,
   });
 
+  const metrics = createServiceMetrics({
+    service: 'gateway',
+    version: env.APP_VERSION,
+    replica: env.REPLICA_ID,
+  });
+  metrics.registerGauge(
+    'banking_gateway_shard_healthy_replicas',
+    'Number of healthy shard endpoints tracked by the gateway',
+  );
+
   const app = Fastify({
     logger: false,
     bodyLimit: 64 * 1024,
@@ -61,11 +87,40 @@ async function main(): Promise<void> {
     connectionTimeout: 10_000,
   });
   attachRequestLogging(app, logger);
+  attachHttpMetrics(app, metrics, 'gateway', env.APP_VERSION, () => {
+    const counts = new Map<string, number>();
+    for (const shard of shardMap.allShards()) {
+      counts.set(shard.id, 0);
+    }
+    for (const replica of health.snapshot()) {
+      if (replica.healthy) {
+        counts.set(replica.shardId, (counts.get(replica.shardId) ?? 0) + 1);
+      }
+    }
+    for (const [shardId, count] of counts.entries()) {
+      metrics.setGauge('banking_gateway_shard_healthy_replicas', count, { shard: shardId });
+    }
+  });
   attachConcurrencyLimit(app, env.MAX_CONCURRENT_REQUESTS);
   registerErrorHandler(app, logger);
 
-  app.get('/healthz', async () => ({ status: 'ok', service: 'gateway' }));
+  let shuttingDown = false;
+
+  app.get('/healthz', async () => ({
+    status: 'ok',
+    service: 'gateway',
+    replica: env.REPLICA_ID,
+    version: env.APP_VERSION,
+  }));
   app.get('/readyz', async (_request, reply) => {
+    if (shuttingDown) {
+      return reply.status(503).send({
+        status: 'draining',
+        service: 'gateway',
+        replica: env.REPLICA_ID,
+        version: env.APP_VERSION,
+      });
+    }
     const summary = health.snapshot();
     const shards = [...new Set(summary.map((replica) => replica.shardId))];
     const missing = shards.filter(
@@ -75,16 +130,36 @@ async function main(): Promise<void> {
       return reply.status(503).send({
         status: 'degraded',
         service: 'gateway',
+        replica: env.REPLICA_ID,
+        version: env.APP_VERSION,
         shardsWithoutHealthyReplica: missing,
       });
     }
-    return { status: 'ok', service: 'gateway' };
+    return {
+      status: 'ok',
+      service: 'gateway',
+      replica: env.REPLICA_ID,
+      version: env.APP_VERSION,
+    };
   });
 
-  registerGatewayRoutes(app, { shardMap, shardClient, coordinatorClient, health });
+  registerGatewayRoutes(app, {
+    shardMap,
+    shardClient,
+    coordinatorClient,
+    health,
+    appVersion: env.APP_VERSION,
+  });
 
   const shutdown = async (signal: string): Promise<void> => {
-    logger.info({ signal }, 'shutting down');
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    logger.info({ signal, drainMs: env.SHUTDOWN_DRAIN_MS }, 'draining gateway before shutdown');
+    if (env.SHUTDOWN_DRAIN_MS > 0) {
+      await new Promise((resolve) => setTimeout(resolve, env.SHUTDOWN_DRAIN_MS));
+    }
     health.stop();
     await app.close().catch(() => undefined);
     process.exit(0);
@@ -93,7 +168,10 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => void shutdown('SIGINT'));
 
   await app.listen({ port: env.PORT, host: '0.0.0.0' });
-  logger.info({ port: env.PORT, replicas: health.snapshot() }, 'gateway listening');
+  logger.info(
+    { port: env.PORT, version: env.APP_VERSION, replicas: health.snapshot() },
+    'gateway listening',
+  );
 }
 
 main().catch((error) => {

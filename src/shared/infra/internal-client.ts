@@ -19,6 +19,7 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
 export interface InternalResponse<T> {
   status: number;
   body: T;
+  headers: Readonly<Record<string, string>>;
 }
 
 export interface FetchOptions {
@@ -79,7 +80,16 @@ export async function fetchJson<T>(url: string, options: FetchOptions): Promise<
         502,
       );
     }
-    return { status: response.status, body: parsed as T };
+    const responseHeaders: Record<string, string> = {};
+    const replicaHeader = response.headers.get('x-replica-id');
+    if (replicaHeader !== null) {
+      responseHeaders['x-replica-id'] = replicaHeader;
+    }
+    const versionHeader = response.headers.get('x-app-version');
+    if (versionHeader !== null) {
+      responseHeaders['x-app-version'] = versionHeader;
+    }
+    return { status: response.status, body: parsed as T, headers: responseHeaders };
   } catch (error) {
     if (isAppError(error)) {
       throw error;

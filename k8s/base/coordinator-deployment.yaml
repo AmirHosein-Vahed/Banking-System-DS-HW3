@@ -1,0 +1,109 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: coordinator
+  namespace: banking
+  labels:
+    app: coordinator
+    tier: application
+spec:
+  selector:
+    app: coordinator
+  ports:
+    - name: http
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+  namespace: banking
+  labels:
+    app: coordinator
+    tier: application
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: coordinator
+  template:
+    metadata:
+      labels:
+        app: coordinator
+        tier: application
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8081"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: coordinator
+          image: ds-banking:0.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/apps/coordinator/main.js"]
+          ports:
+            - name: http
+              containerPort: 8081
+          envFrom:
+            - configMapRef:
+                name: banking-config
+          env:
+            - name: PORT
+              value: "8081"
+            - name: REPLICA_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: MAX_CONCURRENT_REQUESTS
+              valueFrom:
+                configMapKeyRef:
+                  name: banking-config
+                  key: COORDINATOR_MAX_CONCURRENT_REQUESTS
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: COORDINATOR_DATABASE_URL
+            - name: INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: banking-secrets
+                  key: INTERNAL_TOKEN
+            - name: FAULTS
+              value: ""
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: shard-map
+              mountPath: /etc/banking
+              readOnly: true
+      volumes:
+        - name: shard-map
+          configMap:
+            name: shard-map-config

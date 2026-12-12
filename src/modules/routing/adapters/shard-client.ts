@@ -15,6 +15,7 @@ export interface ShardResult<T> {
   readonly body: T;
   readonly shardId: string;
   readonly replicaId: string;
+  readonly shardAppVersion?: string;
 }
 
 export class ShardClient {
@@ -42,7 +43,14 @@ export class ShardClient {
           requestId: request.requestId,
           clientIp: request.ip,
         });
-        return { body: response.body, shardId, replicaId: replica.id };
+        const actualReplicaId = response.headers['x-replica-id'] ?? replica.id;
+        const shardAppVersion = response.headers['x-app-version'];
+        return {
+          body: response.body,
+          shardId,
+          replicaId: actualReplicaId,
+          ...(shardAppVersion === undefined ? {} : { shardAppVersion }),
+        };
       } catch (error) {
         lastError = error;
         if (isAppError(error) && error.httpStatus < 500) {

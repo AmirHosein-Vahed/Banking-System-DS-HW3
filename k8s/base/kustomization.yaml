@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: banking
+resources:
+  - namespace.yaml
+  - configmaps.yaml
+  - secrets.yaml
+  - postgres-shard-a.yaml
+  - postgres-shard-b.yaml
+  - postgres-coordinator.yaml
+  - bootstrap-job.yaml
+  - shard-a-deployment.yaml
+  - shard-b-deployment.yaml
+  - coordinator-deployment.yaml
+  - gateway-deployment.yaml
+  - hpa.yaml
+  - network-policies.yaml

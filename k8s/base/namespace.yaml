@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: banking
+  labels:
+    app.kubernetes.io/name: ds-banking-platform
+    app.kubernetes.io/part-of: ds-assignment3

@@ -1,0 +1,70 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: banking-db-backups
+  namespace: banking
+  labels:
+    app: db-backup
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: banking-db-backup
+  namespace: banking
+  labels:
+    app: db-backup
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: db-backup
+            tier: backup
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: pg-backup
+              image: postgres:17-alpine
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: banking-secrets
+                      key: POSTGRES_USER
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: banking-secrets
+                      key: POSTGRES_PASSWORD
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+                  mkdir -p "/backups/${TS}"
+                  pg_dump -h shard-a-db-primary.banking.svc.cluster.local -Fc -d shard_a -f "/backups/${TS}/shard_a.dump"
+                  pg_dump -h shard-b-db-primary.banking.svc.cluster.local -Fc -d shard_b -f "/backups/${TS}/shard_b.dump"
+                  pg_dump -h coordinator-db-primary.banking.svc.cluster.local -Fc -d coordinator -f "/backups/${TS}/coordinator.dump"
+                  ls -lh "/backups/${TS}"
+                  # Retain last 10 snapshots
+                  ls -1dt /backups/20* 2>/dev/null | tail -n +11 | xargs -r rm -rf
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: banking-db-backups

@@ -34,6 +34,7 @@ export interface GatewayRoutesOptions {
   readonly shardClient: ShardClient;
   readonly coordinatorClient: CoordinatorClient;
   readonly health: HealthRegistry;
+  readonly appVersion?: string;
 }
 
 function idempotencyKey(request: FastifyRequest): string {
@@ -41,9 +42,17 @@ function idempotencyKey(request: FastifyRequest): string {
   return typeof header === 'string' && header.length > 0 && header.length <= 200 ? header : newId();
 }
 
-function routeHeaders(reply: FastifyReply, shardId: string, replicaId: string): void {
+function routeHeaders(
+  reply: FastifyReply,
+  shardId: string,
+  replicaId: string,
+  shardAppVersion?: string,
+): void {
   reply.header('x-shard-id', shardId);
   reply.header('x-replica-id', replicaId);
+  if (shardAppVersion !== undefined) {
+    reply.header('x-shard-version', shardAppVersion);
+  }
 }
 
 export function registerGatewayRoutes(app: FastifyInstance, options: GatewayRoutesOptions): void {
@@ -60,7 +69,7 @@ export function registerGatewayRoutes(app: FastifyInstance, options: GatewayRout
       undefined,
       request,
     );
-    routeHeaders(reply, result.shardId, result.replicaId);
+    routeHeaders(reply, result.shardId, result.replicaId, result.shardAppVersion);
     return {
       status: 'success',
       requestId: request.requestId,
@@ -85,7 +94,7 @@ export function registerGatewayRoutes(app: FastifyInstance, options: GatewayRout
       { amount, requestId },
       request,
     );
-    routeHeaders(reply, result.shardId, result.replicaId);
+    routeHeaders(reply, result.shardId, result.replicaId, result.shardAppVersion);
     return {
       status: 'success',
       requestId,
@@ -110,7 +119,7 @@ export function registerGatewayRoutes(app: FastifyInstance, options: GatewayRout
       { amount, requestId },
       request,
     );
-    routeHeaders(reply, result.shardId, result.replicaId);
+    routeHeaders(reply, result.shardId, result.replicaId, result.shardAppVersion);
     return {
       status: 'success',
       requestId,
@@ -142,7 +151,7 @@ export function registerGatewayRoutes(app: FastifyInstance, options: GatewayRout
         { from, to, amount, requestId },
         request,
       );
-      routeHeaders(reply, result.shardId, result.replicaId);
+      routeHeaders(reply, result.shardId, result.replicaId, result.shardAppVersion);
       return {
         status: 'success',
         requestId,
@@ -186,6 +195,7 @@ export function registerGatewayRoutes(app: FastifyInstance, options: GatewayRout
 
   app.get('/v1/status', async () => ({
     status: 'ok',
+    appVersion: options.appVersion ?? '0.2.0',
     shardMapVersion: options.shardMap.version,
     shardMapFingerprint: options.shardMap.fingerprint(),
     replicas: options.health.snapshot(),
